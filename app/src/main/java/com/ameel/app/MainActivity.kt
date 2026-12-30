@@ -1,6 +1,7 @@
 package com.ameel.app
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityService
 import android.app.*
 import android.content.*
 import android.content.pm.PackageManager
@@ -13,6 +14,8 @@ import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.view.Gravity
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.*
 import kotlin.concurrent.thread
 
@@ -22,9 +25,25 @@ object Saver {
         var d = raw.filter { it.isDigit() }
         if (d.startsWith("00967")) d = d.substring(5)
         if (d.startsWith("967") && d.length == 12) d = d.substring(3)
+        if (d.length == 10 && d.startsWith("0")) d = d.substring(1)
+        // أرقام اليمن: 9 أرقام وتبدأ بـ 7
+        if (d.length == 9 && d.startsWith("7")) return d
+        // أرقام دولية ثانية
+        if ((raw.trim().startsWith("+") || raw.trim().startsWith("00")) &&
+            d.length in 10..15) return d
         if (d.length < 7 || d.length > 15) return null
         if (d.all { it == d[0] }) return null
         return d
+    }
+
+    // لقط الشاشة أضيق، عشان ما يحفظ التواريخ والأوقات
+    fun normalizeScreen(raw: String): String? {
+        var d = raw.filter { it.isDigit() }
+        if (d.startsWith("00967")) d = d.substring(5)
+        if (d.startsWith("967") && d.length == 12) d = d.substring(3)
+        if (d.length == 9 && d.startsWith("7")) return d
+        if (raw.trim().startsWith("+") && d.length in 10..15) return d
+        return null
     }
 
     private fun existing(ctx: Context): Pair<MutableSet<String>, Int> {
@@ -41,6 +60,7 @@ object Saver {
                 while (c.moveToNext()) {
                     val name = c.getString(0) ?: ""
                     normalize(c.getString(1) ?: "")?.let { nums.add(it) }
+                    normalizeScreen(c.getString(1) ?: "")?.let { nums.add(it) }
                     if (name.startsWith("عميل"))
                         name.filter { it.isDigit() }.toIntOrNull()?.let {
                             if (it > maxClient) maxClient = it
@@ -52,14 +72,14 @@ object Saver {
     }
 
     @Synchronized
-    fun saveAll(ctx: Context, raws: Collection<String>): Int {
+    fun saveAll(ctx: Context, raws: Collection<String>, fromScreen: Boolean = false): Int {
         if (ctx.checkSelfPermission(Manifest.permission.WRITE_CONTACTS)
             != PackageManager.PERMISSION_GRANTED) return 0
         val (nums, start) = existing(ctx)
         var counter = start
         var saved = 0
         for (raw in raws) {
-            val num = normalize(raw) ?: continue
+            val num = (if (fromScreen) normalizeScreen(raw) else normalize(raw)) ?: continue
             if (num in nums) continue
             counter++
             try {
@@ -136,12 +156,12 @@ class WatchService : Service() {
         super.onCreate()
         if (Build.VERSION.SDK_INT >= 26) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel("ameel", "حفظ العملاء", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel("ameel", "العز الشعيبي", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val b = if (Build.VERSION.SDK_INT >= 26)
             Notification.Builder(this, "ameel") else Notification.Builder(this)
-        val notif = b.setContentTitle("حفظ العملاء")
+        val notif = b.setContentTitle("العز الشعيبي")
             .setContentText("ألقط أي رقم جديد وأحفظه")
             .setSmallIcon(android.R.drawable.ic_menu_call).build()
         if (Build.VERSION.SDK_INT >= 29)
@@ -180,6 +200,45 @@ class NotifListener : NotificationListenerService() {
     }
 }
 
+// ذي هي ميزة صاحبك: يقرأ الشاشة وانت تمرّر
+class ScreenService : AccessibilityService() {
+    private val seen = mutableSetOf<String>()
+    private var lastRun = 0L
+    private val apps = setOf(
+        "com.whatsapp", "com.whatsapp.w4b",
+        "com.google.android.dialer", "com.android.dialer",
+        "com.samsung.android.dialer", "com.android.contacts",
+        "com.google.android.apps.messaging", "com.android.mms"
+    )
+    private val phoneRegex = Regex("(\\+|00)?[0-9][0-9 \\-]{7,}[0-9]")
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString() ?: return
+        if (pkg !in apps) return
+        val now = System.currentTimeMillis()
+        if (now - lastRun < 800) return
+        lastRun = now
+        val root = rootInActiveWindow ?: return
+        val texts = mutableListOf<String>()
+        collect(root, texts)
+        val found = texts.flatMap { t ->
+            phoneRegex.findAll(t).map { it.value }.toList()
+        }.filter { Saver.normalizeScreen(it) != null }
+            .filter { seen.add(Saver.normalizeScreen(it)!!) }
+        if (found.isNotEmpty()) thread { Saver.saveAll(this, found, true) }
+    }
+
+    private fun collect(node: AccessibilityNodeInfo, out: MutableList<String>) {
+        node.text?.toString()?.let { out.add(it) }
+        node.contentDescription?.toString()?.let { out.add(it) }
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collect(it, out) }
+        }
+    }
+
+    override fun onInterrupt() {}
+}
+
 class MainActivity : Activity() {
     private lateinit var text: TextView
     override fun onCreate(b: Bundle?) {
@@ -204,11 +263,17 @@ class MainActivity : Activity() {
             requestPermissions(perms.toTypedArray(), 1)
             val i = Intent(this, WatchService::class.java)
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
-            text.text = "اشتغل، جاري مسح المكالمات والرسايل القديمة وحفظ الجديد"
+            text.text = "اشتغل، جاري مسح المكالمات والرسايل القديمة"
             thread {
                 val n = Saver.scanOld(this)
                 runOnUiThread { text.text = "تم، حفظت $n رقم جديد\nوالجديد بينحفظ لحاله" }
             }
+        }
+        val screenBtn = Button(this)
+        screenBtn.text = "تفعيل لقط الشاشة (تمرير المحادثات)"
+        screenBtn.textSize = 20f
+        screenBtn.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
         val notifBtn = Button(this)
         notifBtn.text = "تفعيل لقط الواتساب من الإشعارات"
@@ -223,14 +288,14 @@ class MainActivity : Activity() {
             text.text = "توقف، والأرقام المحفوظة باقية ما انمسحت"
         }
         layout.addView(text); layout.addView(start)
-        layout.addView(notifBtn); layout.addView(stop)
+        layout.addView(screenBtn); layout.addView(notifBtn); layout.addView(stop)
         setContentView(layout)
         refresh()
     }
     override fun onResume() { super.onResume(); if (::text.isInitialized) refresh() }
     private fun refresh() {
         val p = getSharedPreferences("ameel", MODE_PRIVATE)
-        text.text = "حفظ العملاء\nآخر عميل: ${p.getInt("last", 0)}\n" +
+        text.text = "العز الشعيبي\nحفظ الأرقام تلقائيا\nآخر عميل: ${p.getInt("last", 0)}\n" +
             "اضغط تشغيل ووافق على كل الأذونات"
     }
 }
